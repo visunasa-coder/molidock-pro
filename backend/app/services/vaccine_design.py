@@ -220,10 +220,17 @@ def assemble_construct(
     *,
     add_start_methionine: bool = True,
 ) -> dict:
-    by_id = {item["id"]: item for item in candidates}
-    selected = [by_id[item_id] for item_id in selected_ids if item_id in by_id]
-    if not selected:
+    if not selected_ids:
         raise ValueError("Select at least one available epitope candidate.")
+    if len(selected_ids) != len(set(selected_ids)):
+        raise ValueError("Candidate IDs must be unique.")
+    by_id = {item["id"]: item for item in candidates}
+    valid_selected = [item_id for item_id in selected_ids if item_id in by_id]
+    if not valid_selected:
+        raise ValueError("Select at least one available epitope candidate.")
+    if len(valid_selected) != len(selected_ids):
+        raise ValueError("One or more selected candidate IDs are unavailable.")
+    selected = [by_id[item_id] for item_id in selected_ids]
 
     parts = []
     previous_type = None

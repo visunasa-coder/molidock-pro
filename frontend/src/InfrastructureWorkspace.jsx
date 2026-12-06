@@ -1,0 +1,37 @@
+﻿import React, { useCallback, useEffect, useState } from "react";
+import { Activity, AlertTriangle, CheckCircle2, RefreshCw, Server } from "lucide-react";
+import { request } from "./api";
+import "./ScientificWorkspaces.css";
+
+export default function InfrastructureWorkspace() {
+  const [data, setData] = useState(null);
+  const [readiness, setReadiness] = useState(null);
+  const [resources, setResources] = useState(null);
+  const [registry, setRegistry] = useState(null);
+  const [resourceMode, setResourceMode] = useState("balanced");
+  const [error, setError] = useState("");
+  const [readinessError, setReadinessError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const refresh = useCallback(async () => {
+    setLoading(true); setError("");
+    const signal = AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined;
+    const [enginesResult, readyResult, resourceResult, registryResult] = await Promise.allSettled([request("/engines", { signal }), request("/internal/readiness", { signal }), request(`/health/resources?mode=${resourceMode}`, { signal }), request("/health/capabilities", { signal })]);
+    if (enginesResult.status === "fulfilled") setData(enginesResult.value);
+    else setError(enginesResult.reason?.name === "TimeoutError" ? "Engine diagnostics timed out. Check that the authenticated local API is reachable, then retry." : enginesResult.reason?.message || "Could not read engine status");
+    if (readyResult.status === "fulfilled") { setReadiness(readyResult.value); setReadinessError(""); }
+    else { setReadiness(null); setReadinessError(readyResult.reason?.name === "TimeoutError" ? "Readiness check timed out." : readyResult.reason?.message || "Readiness endpoint is unavailable."); }
+    if (resourceResult.status === "fulfilled") setResources(resourceResult.value);
+    if (registryResult.status === "fulfilled") setRegistry(registryResult.value.scientific_registry);
+    setLoading(false);
+  }, [resourceMode]);
+  useEffect(() => { refresh(); }, [refresh]);
+  return <div className="science-workspace">
+    <section className="science-card"><div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:12}}><div><p className="science-kicker">COMPUTATIONAL RESOURCE MANAGER</p><h3>Live machine budget</h3></div><select aria-label="Resource mode" value={resourceMode} onChange={(event)=>setResourceMode(event.target.value)}><option value="balanced">Balanced · default</option><option value="performance">Performance · opt in</option></select></div>{resources ? <><div className="science-columns"><div><div className="engine-row"><b>Logical CPUs</b><span>{resources.observed.logical_cpus} detected · {resources.advisory_budgets.cpu_threads} thread budget</span></div><div className="engine-row"><b>Available RAM</b><span>{resources.observed.available_ram_bytes == null ? "Unavailable" : `${(resources.observed.available_ram_bytes/1024**3).toFixed(1)} GiB available · ${resources.advisory_budgets.job_ram_gib ?? "n/a"} GiB advisory job budget`}</span></div></div><div><div className="engine-row"><b>Storage</b><span>{(resources.observed.storage_free_bytes/1024**3).toFixed(1)} GiB free · {(resources.advisory_budgets.additional_storage_headroom_bytes/1024**3).toFixed(1)} GiB headroom above protected reserve</span></div><div className="engine-row"><b>GPU</b><span>{resources.observed.gpu.available ? resources.observed.gpu.devices.map((gpu,index)=>`GPU ${index+1}: ${gpu.utilization_percent}% · ${(gpu.memory_used_mib/1024).toFixed(1)}/${(gpu.memory_total_mib/1024).toFixed(1)} GiB VRAM`).join("; ") : "Telemetry unavailable"}</span></div></div></div><p className="science-limit">Docking and converter subprocesses use OS memory limits; POSIX also enforces CPU time. Vina receives a bounded thread request. GPU budgets and unconnected scientific modules remain advisory.</p>{resources.limitations.map((item)=><p className="science-limit" key={item}>{item}</p>)}</> : <p>Resource telemetry is unavailable. Retry the status refresh.</p>}</section>
+    <section className="science-card science-intro"><div className="science-icon"><Server size={21}/></div><div><p className="science-kicker">LOCAL SCIENTIFIC INFRASTRUCTURE</p><h2>Engine and service status</h2><p>Capability is reported from backend probes and configured local services. Detection is kept separate from executable support.</p></div><button className="secondary-button" onClick={refresh} disabled={loading}><RefreshCw size={15}/>{loading?"Refreshing":"Refresh status"}</button></section>
+    {error && <div className="science-callout" role="alert"><AlertTriangle size={16}/>{error}</div>}
+    <section className="science-columns"><article className="science-card"><h3><Activity size={17}/> Scientific engines</h3>{data?.engines?.map((engine)=><div className="engine-row" key={engine.id}><span className={engine.available?"status-dot good":"status-dot"}/><div><b>{engine.id.replaceAll("_"," ")}</b><small>{engine.version || engine.status}</small></div><span className={engine.execution_supported?"engine-badge supported":"engine-badge"}>{engine.execution_supported?"Execution adapter":"Detection only"}</span></div>) || <p>Engine status is loading.</p>}{data?.limitations?.map((item)=><p className="science-limit" key={item}>{item}</p>)}</article>
+    <article className="science-card"><h3><CheckCircle2 size={17}/> Application readiness</h3><p className="readiness-status">{readiness?.status || (readinessError ? "Unavailable" : "Checking…")}</p>{readinessError && <div className="science-callout" role="alert"><AlertTriangle size={16}/>{readinessError}</div>}{Object.entries(readiness?.checks || {}).map(([name,value])=><div className="engine-row" key={name}><span className={value==="ok"?"status-dot good":"status-dot bad"}/><div><b>{name}</b><small>{value}</small></div></div>)}<p className="science-limit">Local readiness checks database connectivity, migration revision, and configured storage writability. It does not validate deployment durability or distributed workers.</p></article></section>
+    {data?.chemistry_runtime?.installed && <section className="science-card"><h3>RDKit capability diagnostics · {data.chemistry_runtime.version}</h3><p className="science-limit">Small deterministic probes establish local module capability only; they do not validate scientific suitability.</p>{data.chemistry_runtime.capabilities.map((item)=><div className="engine-row" key={item.id}><span className={item.available?"status-dot good":"status-dot bad"}/><div><b>{item.id.replaceAll("_"," ")}</b><small>{item.status} · {item.detail}</small></div></div>)}</section>}
+    {registry && <section className="science-card"><h3>Operational scientific capability registry</h3><p className="science-limit">Availability reports configured adapters and bounded software paths. It does not certify scientific validity.</p>{registry.operations.map((operation)=><div className="engine-row" key={operation.id}><span className={operation.available?"status-dot good":"status-dot"}/><div><b>{operation.id.replaceAll("_"," ")}</b><small>{operation.state} · {operation.engine} · {operation.scope}</small><small>{operation.endpoint} · {operation.input_limit}</small><small>Resource control: {operation.resource_control}</small></div></div>)}{registry.detected_engines_without_enabled_adapters.map((engine)=><div className="engine-row" key={engine.id}><span className="status-dot"/><div><b>{engine.id}</b><small>{engine.state}; detection does not enable execution.</small></div></div>)}</section>}
+  </div>;
+}

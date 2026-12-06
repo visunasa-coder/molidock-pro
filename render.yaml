@@ -5,11 +5,15 @@ services:
     plan: free
     rootDir: backend
     dockerfilePath: ./Dockerfile
-    healthCheckPath: /health
+    healthCheckPath: /ready
     autoDeployTrigger: commit
     envVars:
       - key: ENVIRONMENT
         value: production
+      - key: SCIENTIFIC_DATA_MODE
+        value: ONLINE_ONLY
+      - key: RELEASE_RDPLMI_ENABLED
+        value: "false"
       - key: API_BASE_URL
         value: https://molidock-pro-1.onrender.com
       - key: FRONTEND_BASE_URL
@@ -17,7 +21,7 @@ services:
       - key: CORS_ORIGINS
         value: https://molidock-pro.vercel.app
       - key: DATABASE_URL
-        value: sqlite:///./molidock.db
+        sync: false
       - key: STORAGE_DIR
         value: /app/storage
       - key: SECRET_KEY

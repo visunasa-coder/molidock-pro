@@ -34,11 +34,51 @@ def count_jobs_this_month(db: Session, user: User) -> int:
 
 
 def ensure_can_start_job(db: Session, user: User) -> None:
+    ensure_can_start_jobs(db, user, requested_jobs=1)
+
+
+def check_can_start_job(db: Session, user: User) -> None:
+    check_can_start_jobs(db, user, requested_jobs=1)
+
+
+def check_can_start_jobs(db: Session, user: User, *, requested_jobs: int) -> None:
+    """Fast, non-locking quota preflight; final enforcement must lock and recheck."""
+    if requested_jobs < 1:
+        raise ValueError("requested_jobs must be positive")
     used = count_jobs_this_month(db, user)
-    limit = monthly_job_limit(user)
-    if used >= limit:
+    _raise_if_quota_exceeded(
+        user,
+        used=used,
+        requested_jobs=requested_jobs,
+        limit=monthly_job_limit(user),
+    )
+
+
+def ensure_can_start_jobs(db: Session, user: User, *, requested_jobs: int) -> None:
+    """Lock the owner row, then enforce quota in the same transaction as job insertion."""
+    if requested_jobs < 1:
+        raise ValueError("requested_jobs must be positive")
+    locked_user = db.execute(
+        select(User).where(User.id == user.id).with_for_update()
+    ).scalar_one_or_none()
+    if locked_user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User account not found")
+    used = count_jobs_this_month(db, locked_user)
+    _raise_if_quota_exceeded(
+        locked_user,
+        used=used,
+        requested_jobs=requested_jobs,
+        limit=monthly_job_limit(locked_user),
+    )
+
+
+def _raise_if_quota_exceeded(user: User, *, used: int, requested_jobs: int, limit: int) -> None:
+    if used + requested_jobs > limit:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail=f"Monthly docking quota reached for {user.plan.value} plan ({used}/{limit}). Upgrade required.",
+            detail=(
+                f"Monthly docking quota reached for {user.plan.value} plan "
+                f"({used}/{limit} used; {requested_jobs} requested). Upgrade required."
+            ),
         )
 

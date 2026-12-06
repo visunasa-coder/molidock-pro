@@ -23,6 +23,7 @@ class UserOut(BaseModel):
     full_name: str
     plan: Plan
     is_active: bool
+    platform_admin: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -45,6 +46,12 @@ class BoxParams(BaseModel):
         return value
 
 
+class ContactCoordinates(BaseModel):
+    x: float
+    y: float
+    z: float
+
+
 class Contact(BaseModel):
     residue: str
     chain: str
@@ -53,6 +60,8 @@ class Contact(BaseModel):
     receptor_atom: str
     distance_angstrom: float
     interaction_type: str
+    ligand_coordinates: ContactCoordinates | None = None
+    receptor_coordinates: ContactCoordinates | None = None
 
 
 class DockingMode(BaseModel):
@@ -72,6 +81,10 @@ class JobFileLinks(BaseModel):
 
 class DockingJobOut(BaseModel):
     id: str
+    batch_id: str | None = None
+    batch_index: int | None = None
+    batch_size: int | None = None
+    seed: int | None = Field(default=None, ge=1, le=2_147_483_647)
     protein_name: str
     ligand_name: str
     status: JobStatus
@@ -79,6 +92,7 @@ class DockingJobOut(BaseModel):
     best_affinity_kcal_mol: float | None = None
     modes: list[DockingMode] = []
     contacts: list[Contact] = []
+    pose_contacts: list[dict] = []
     warnings: list[str] = []
     error_message: str = ""
     files: JobFileLinks = JobFileLinks()
@@ -100,6 +114,9 @@ class ADMETPrediction(BaseModel):
     lipinski_violations: int
     soluble_signal: Literal["low", "moderate", "high"]
     oral_druglikeness_signal: Literal["weak", "moderate", "strong"]
+    method: str = "descriptor_threshold_heuristic"
+    software_version: str | None = None
+    thresholds: dict[str, float | int] = Field(default_factory=dict)
     notes: list[str]
 class VaccineProjectCreate(BaseModel):
     name: str = Field(default="Candidate vaccine", min_length=1, max_length=255)
@@ -108,6 +125,7 @@ class VaccineProjectCreate(BaseModel):
 
 
 class VaccineAnalysisRequest(BaseModel):
+    consent_external_sequence_processing: bool = False
     mhc_i_alleles: list[str] = Field(
         default=["HLA-A*01:01", "HLA-A*02:01", "HLA-A*03:01", "HLA-A*24:02"],
         min_length=1,

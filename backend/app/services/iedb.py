@@ -1,5 +1,6 @@
 import csv
 import io
+import math
 from typing import Any
 
 import requests
@@ -9,6 +10,8 @@ from app.config import get_settings
 
 IEDB_PROVIDER_NAME = "IEDB Analysis Resource"
 IEDB_PROVIDER_URL = "https://tools.iedb.org/main/tools-api/"
+VALID_AMINO_ACIDS = frozenset("ACDEFGHIKLMNPQRSTVWY")
+MAX_IEDB_RESPONSE_BYTES = 20 * 1024 * 1024
 
 
 class IEDBPredictionError(RuntimeError):
@@ -50,6 +53,14 @@ def predict_mhc_binding(
         mhc_class=mhc_class,
         rank_threshold=rank_threshold,
     )
+    _validate_predictions_against_sequence(
+        predictions,
+        sequence=sequence,
+        alleles=alleles,
+        peptide_length=peptide_length,
+    )
+    if any(not 0 <= item["rankPercent"] <= 100 for item in predictions):
+        raise IEDBPredictionError("IEDB returned an out-of-range percentile rank.")
     predictions.sort(key=lambda item: (item["rankPercent"], item["allele"], item["start"]))
 
     return {
@@ -86,6 +97,11 @@ def predict_bcell_epitopes(
         timeout_seconds=settings.iedb_timeout_seconds,
     )
     residues, regions = parse_bcell_tsv(text)
+    if len(residues) != len(sequence) or any(
+        item["position"] != index + 1 or item["residue"] != residue
+        for index, (item, residue) in enumerate(zip(residues, sequence))
+    ):
+        raise IEDBPredictionError("IEDB B-cell response did not match the submitted sequence.")
 
     return {
         "provider": IEDB_PROVIDER_NAME,
@@ -126,6 +142,12 @@ def predict_mhci_processing(
         timeout_seconds=settings.iedb_timeout_seconds,
     )
     predictions = parse_processing_tsv(text)
+    _validate_predictions_against_sequence(
+        predictions,
+        sequence=sequence,
+        alleles=alleles,
+        peptide_length=peptide_length,
+    )
     predictions.sort(key=lambda item: (-item["totalScore"], item["allele"], item["start"]))
     return {
         "provider": IEDB_PROVIDER_NAME,
@@ -153,21 +175,22 @@ def parse_mhc_tsv(text: str, *, mhc_class: str, rank_threshold: float) -> list[d
     predictions = []
     for row in rows:
         rank = _required_float(row, rank_column)
-        predictions.append(
-            {
-                "allele": row["allele"],
-                "sequenceNumber": _required_int(row, "seq_num"),
-                "start": _required_int(row, "start"),
-                "end": _required_int(row, "end"),
-                "length": _required_int(row, "length"),
-                "peptide": row["peptide"],
-                "core": row.get("core") or row.get("core_peptide") or row["peptide"],
-                "score": _optional_float(row.get("score")),
-                "affinityNm": _optional_float(row.get("ic50")),
-                "rankPercent": rank,
-                "isBinder": rank <= rank_threshold,
-            }
-        )
+        peptide = (row.get("peptide") or "").strip().upper()
+        prediction = {
+            "allele": (row.get("allele") or "").strip(),
+            "sequenceNumber": _required_int(row, "seq_num"),
+            "start": _required_int(row, "start"),
+            "end": _required_int(row, "end"),
+            "length": _required_int(row, "length"),
+            "peptide": peptide,
+            "core": (row.get("core") or row.get("core_peptide") or peptide).strip().upper(),
+            "score": _optional_float(row.get("score")),
+            "affinityNm": _optional_float(row.get("ic50")),
+            "rankPercent": rank,
+            "isBinder": rank <= rank_threshold,
+        }
+        _validate_prediction_coordinates(prediction)
+        predictions.append(prediction)
     return predictions
 
 
@@ -190,9 +213,9 @@ def parse_processing_tsv(text: str) -> list[dict]:
             "ic50_score",
         },
     )
-    return [
+    predictions = [
         {
-            "allele": row["allele"],
+            "allele": (row.get("allele") or "").strip(),
             "sequenceNumber": _required_int(row, "seq_num"),
             "start": _required_int(row, "start"),
             "end": _required_int(row, "end"),
@@ -207,6 +230,9 @@ def parse_processing_tsv(text: str) -> list[dict]:
         }
         for row in rows
     ]
+    for prediction in predictions:
+        _validate_prediction_coordinates(prediction)
+    return predictions
 
 
 def parse_bcell_tsv(text: str) -> tuple[list[dict], list[dict]]:
@@ -249,19 +275,63 @@ def _post_tsv(
 ) -> str:
     client = http_client or requests
     url = f"{base_url.rstrip('/')}/{endpoint}/"
+    response = None
     try:
-        response = client.post(url, data=payload, timeout=timeout_seconds)
+        response = client.post(url, data=payload, timeout=timeout_seconds, stream=True)
         response.raise_for_status()
-    except requests.RequestException as exc:
-        raise IEDBPredictionError(f"IEDB {endpoint} request failed: {exc}") from exc
+    except requests.RequestException:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+        raise IEDBPredictionError(f"IEDB {endpoint} request failed.") from None
 
-    text = response.text.strip()
+    text = _read_limited_text_response(response, endpoint=endpoint).strip()
     if not text:
         raise IEDBPredictionError(f"IEDB {endpoint} returned an empty response.")
     if "\t" not in text.partition("\n")[0]:
-        detail = " ".join(text.split())[:240]
-        raise IEDBPredictionError(f"IEDB {endpoint} returned an unexpected response: {detail}")
+        raise IEDBPredictionError(f"IEDB {endpoint} returned an unexpected response format.")
     return text
+
+
+def _read_limited_text_response(response, *, endpoint: str) -> str:
+    try:
+        headers = getattr(response, "headers", {})
+        content_length = headers.get("Content-Length") if hasattr(headers, "get") else None
+        if content_length is not None:
+            try:
+                announced = int(content_length)
+            except (TypeError, ValueError):
+                raise IEDBPredictionError(f"IEDB {endpoint} returned an invalid response length.") from None
+            if announced < 0 or announced > MAX_IEDB_RESPONSE_BYTES:
+                raise IEDBPredictionError(f"IEDB {endpoint} response exceeded the permitted size.")
+
+        iterator = getattr(response, "iter_content", None)
+        if callable(iterator):
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in iterator(chunk_size=64 * 1024):
+                if not isinstance(chunk, bytes):
+                    raise IEDBPredictionError(f"IEDB {endpoint} returned an invalid response body.")
+                total += len(chunk)
+                if total > MAX_IEDB_RESPONSE_BYTES:
+                    raise IEDBPredictionError(f"IEDB {endpoint} response exceeded the permitted size.")
+                chunks.append(chunk)
+            encoding = getattr(response, "encoding", None) or "utf-8"
+            try:
+                return b"".join(chunks).decode(encoding, errors="strict")
+            except (LookupError, UnicodeDecodeError):
+                raise IEDBPredictionError(f"IEDB {endpoint} returned invalid text data.") from None
+
+        text = getattr(response, "text", None)
+        if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_IEDB_RESPONSE_BYTES:
+            raise IEDBPredictionError(f"IEDB {endpoint} response exceeded the permitted size.")
+        return text
+    except requests.RequestException:
+        raise IEDBPredictionError(f"IEDB {endpoint} response download failed.") from None
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
 
 
 def _read_tsv(text: str) -> list[dict[str, str]]:
@@ -283,18 +353,24 @@ def _require_columns(rows: list[dict[str, str]], required: set[str]) -> None:
 
 def _required_float(row: dict[str, str], key: str) -> float:
     try:
-        return float(row[key])
+        value = float(row[key])
     except (KeyError, TypeError, ValueError) as exc:
         raise IEDBPredictionError(f"IEDB returned an invalid {key} value.") from exc
+    if not math.isfinite(value):
+        raise IEDBPredictionError(f"IEDB returned an invalid {key} value.")
+    return value
 
 
 def _optional_float(value: str | None) -> float | None:
     if value is None or not value.strip():
         return None
     try:
-        return float(value)
+        parsed = float(value)
     except ValueError as exc:
         raise IEDBPredictionError("IEDB returned an invalid numeric prediction value.") from exc
+    if not math.isfinite(parsed):
+        raise IEDBPredictionError("IEDB returned an invalid numeric prediction value.")
+    return parsed
 
 
 def _required_int(row: dict[str, str], key: str) -> int:
@@ -302,6 +378,40 @@ def _required_int(row: dict[str, str], key: str) -> int:
         return int(row[key])
     except (KeyError, TypeError, ValueError) as exc:
         raise IEDBPredictionError(f"IEDB returned an invalid {key} value.") from exc
+
+
+def _validate_prediction_coordinates(prediction: dict) -> None:
+    start, end = prediction["start"], prediction["end"]
+    peptide = prediction["peptide"]
+    if (
+        prediction["sequenceNumber"] != 1
+        or start < 1
+        or end < start
+        or prediction["length"] != end - start + 1
+        or len(peptide) != prediction["length"]
+        or not peptide
+        or set(peptide) - VALID_AMINO_ACIDS
+        or not prediction["allele"]
+    ):
+        raise IEDBPredictionError("IEDB returned inconsistent peptide coordinates or sequence data.")
+
+
+def _validate_predictions_against_sequence(
+    predictions: list[dict],
+    *,
+    sequence: str,
+    alleles: list[str],
+    peptide_length: int,
+) -> None:
+    allowed_alleles = set(alleles)
+    for item in predictions:
+        if (
+            item["allele"] not in allowed_alleles
+            or item["length"] != peptide_length
+            or item["end"] > len(sequence)
+            or sequence[item["start"] - 1 : item["end"]] != item["peptide"]
+        ):
+            raise IEDBPredictionError("IEDB prediction did not match the submitted sequence and parameters.")
 
 
 def _build_bcell_region(residues: list[dict]) -> dict:

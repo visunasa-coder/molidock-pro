@@ -2,7 +2,8 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 
 import bcrypt
-from jose import JWTError, jwt
+import jwt
+from jwt import InvalidTokenError
 
 from app.config import get_settings
 
@@ -21,10 +22,15 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, password_hash: str) -> bool:
-    if password_hash.startswith(PASSWORD_SCHEME_PREFIX):
-        stored_hash = password_hash.removeprefix(PASSWORD_SCHEME_PREFIX).encode("ascii")
-        return bcrypt.checkpw(_password_secret(password), stored_hash)
-    return bcrypt.checkpw(password.encode("utf-8")[:72], password_hash.encode("ascii"))
+    if not isinstance(password, str) or not isinstance(password_hash, str):
+        return False
+    try:
+        if password_hash.startswith(PASSWORD_SCHEME_PREFIX):
+            stored_hash = password_hash.removeprefix(PASSWORD_SCHEME_PREFIX).encode("ascii")
+            return bcrypt.checkpw(_password_secret(password), stored_hash)
+        return bcrypt.checkpw(password.encode("utf-8")[:72], password_hash.encode("ascii"))
+    except (AttributeError, TypeError, UnicodeEncodeError, ValueError):
+        return False
 
 
 def create_access_token(subject: str) -> str:
@@ -38,7 +44,7 @@ def decode_access_token(token: str) -> str | None:
     settings = get_settings()
     try:
         payload = jwt.decode(token, settings.secret_key, algorithms=[ALGORITHM])
-    except JWTError:
+    except InvalidTokenError:
         return None
     subject = payload.get("sub")
     return str(subject) if subject else None

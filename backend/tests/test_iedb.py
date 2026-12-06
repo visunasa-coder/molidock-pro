@@ -1,7 +1,9 @@
 import pytest
 
+from app.services import iedb
 from app.services.iedb import (
     IEDBPredictionError,
+    _post_tsv,
     parse_bcell_tsv,
     parse_mhc_tsv,
     parse_processing_tsv,
@@ -32,21 +34,35 @@ HLA-A*01:01\t1\t2\t10\t9\tLYNTVATLY\t1.2896\t1.3692\t-3.8196\t2.6588\t-1.1608\t6
 
 
 class FakeResponse:
-    def __init__(self, text: str):
+    def __init__(self, text: str, *, headers=None, chunks=None):
         self.text = text
+        self.headers = headers or {}
+        self.chunks = chunks
+        self.encoding = "utf-8"
+        self.closed = False
 
     def raise_for_status(self) -> None:
         return None
+
+    def iter_content(self, *, chunk_size: int):
+        if self.chunks is None:
+            yield self.text.encode("utf-8")
+        else:
+            yield from self.chunks
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class FakeClient:
     def __init__(self, text: str):
         self.text = text
         self.calls = []
+        self.response = FakeResponse(text)
 
-    def post(self, url: str, *, data: dict, timeout: int) -> FakeResponse:
-        self.calls.append({"url": url, "data": data, "timeout": timeout})
-        return FakeResponse(self.text)
+    def post(self, url: str, *, data: dict, timeout: int, stream: bool) -> FakeResponse:
+        self.calls.append({"url": url, "data": data, "timeout": timeout, "stream": stream})
+        return self.response
 
 
 def test_parse_mhc_i_tsv_marks_rank_binders() -> None:
@@ -83,6 +99,8 @@ def test_predict_mhc_i_repeats_length_for_each_allele() -> None:
 
     assert client.calls[0]["data"]["length"] == "9,9"
     assert client.calls[0]["url"].endswith("/mhci/")
+    assert client.calls[0]["stream"] is True
+    assert client.response.closed
     assert result["binderCount"] == 1
     assert result["totalPredictions"] == 2
     assert result["returnedPredictions"] == 1
@@ -128,3 +146,88 @@ def test_parse_mhc_tsv_rejects_provider_contract_change() -> None:
             mhc_class="mhc-i",
             rank_threshold=1.0,
         )
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "HLA-A*01:01\t1\t2\t10\t9\tLYNTVATLY\tLYNTVATLY\tLYNTVATLY\t0.0909\tnan",
+        "HLA-A*01:01\t1\t2\t11\t9\tLYNTVATLY\tLYNTVATLY\tLYNTVATLY\t0.0909\t1.1",
+    ],
+)
+def test_parse_mhc_tsv_rejects_nonfinite_or_inconsistent_provider_values(row: str) -> None:
+    malformed = MHC_I_TSV.splitlines()[0] + "\n" + row + "\n"
+    with pytest.raises(IEDBPredictionError):
+        parse_mhc_tsv(malformed, mhc_class="mhc-i", rank_threshold=2.0)
+
+
+def test_predict_mhc_binding_rejects_peptide_not_matching_submitted_sequence() -> None:
+    client = FakeClient(MHC_I_TSV)
+
+    with pytest.raises(IEDBPredictionError, match="did not match the submitted sequence"):
+        predict_mhc_binding(
+            sequence="AAAAAAAAAAAAAAAAAAAA",
+            mhc_class="mhc-i",
+            alleles=["HLA-A*01:01"],
+            peptide_length=9,
+            method="recommended_epitope",
+            rank_threshold=2.0,
+            result_limit=10,
+            http_client=client,
+        )
+
+
+def test_predict_bcell_rejects_residues_not_matching_submitted_sequence() -> None:
+    from app.services.iedb import predict_bcell_epitopes
+
+    with pytest.raises(IEDBPredictionError, match="did not match the submitted sequence"):
+        predict_bcell_epitopes(
+            sequence="AAAAA",
+            method="Bepipred-2.0",
+            http_client=FakeClient(BCELL_TSV),
+        )
+
+
+def test_iedb_transport_errors_do_not_echo_sensitive_details() -> None:
+    class FailingClient:
+        def post(self, *_args, **_kwargs):
+            import requests
+
+            raise requests.HTTPError("private request URL contains sensitive sequence data")
+
+    with pytest.raises(IEDBPredictionError) as error:
+        _post_tsv(
+            "mhci",
+            {"sequence_text": "CONFIDENTIAL_SEQUENCE"},
+            http_client=FailingClient(),
+            base_url="https://iedb.example.org",
+            timeout_seconds=5,
+        )
+    assert "sensitive sequence data" not in str(error.value)
+    assert "CONFIDENTIAL_SEQUENCE" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeResponse("", headers={"Content-Length": "5"}),
+        FakeResponse("", chunks=[b"1234", b"5"]),
+    ],
+)
+def test_iedb_response_size_is_bounded_and_response_is_closed(monkeypatch, response) -> None:
+    monkeypatch.setattr(iedb, "MAX_IEDB_RESPONSE_BYTES", 4)
+
+    class Client:
+        def post(self, *_args, **_kwargs):
+            return response
+
+    with pytest.raises(IEDBPredictionError, match="exceeded the permitted size"):
+        _post_tsv(
+            "mhci",
+            {"sequence_text": "ACDEFGHIK"},
+            http_client=Client(),
+            base_url="https://iedb.example.org",
+            timeout_seconds=5,
+        )
+
+    assert response.closed

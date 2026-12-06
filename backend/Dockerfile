@@ -15,8 +15,10 @@ COPY requirements.txt requirements-admet.txt ./
 
 RUN pip install --no-cache-dir -r requirements.txt -r requirements-admet.txt
 
+# SHA-256 of the pinned v1.2.7 Linux x86_64 release asset.
 RUN wget https://github.com/ccsb-scripps/AutoDock-Vina/releases/download/v1.2.7/vina_1.2.7_linux_x86_64 \
     -O /usr/local/bin/vina \
+    && printf '%s  %s\n' 'f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644' '/usr/local/bin/vina' | sha256sum --check --status \
     && chmod +x /usr/local/bin/vina
 
 COPY . .

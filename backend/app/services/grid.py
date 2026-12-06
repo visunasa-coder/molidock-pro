@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 
 
@@ -17,10 +18,10 @@ def calculate_bounding_box_grid(
 
     if not path.is_file():
         raise FileNotFoundError(f"Structure file not found: {path}")
-    if padding < 0:
-        raise ValueError("Grid padding must be non-negative")
-    if max_size <= 0:
-        raise ValueError("Maximum grid size must be positive")
+    if not math.isfinite(padding) or padding < 0:
+        raise ValueError("Grid padding must be finite and non-negative")
+    if not math.isfinite(max_size) or max_size <= 0:
+        raise ValueError("Maximum grid size must be finite and positive")
 
     coordinates = _read_coordinates(path)
     if not coordinates:
@@ -71,14 +72,14 @@ def _read_coordinates(path: Path) -> list[tuple[float, float, float]]:
         if not line.startswith(("ATOM", "HETATM")):
             continue
         try:
-            coordinates.append(
-                (
-                    float(line[30:38]),
-                    float(line[38:46]),
-                    float(line[46:54]),
-                )
+            coordinate = (
+                float(line[30:38]),
+                float(line[38:46]),
+                float(line[46:54]),
             )
         except ValueError:
             continue
+        if all(math.isfinite(value) for value in coordinate):
+            coordinates.append(coordinate)
 
     return coordinates

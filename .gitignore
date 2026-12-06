@@ -10,6 +10,7 @@ frontend/dist/
 # Environment
 .env
 .env.*
+!frontend/.env.production
 
 # Build
 build/

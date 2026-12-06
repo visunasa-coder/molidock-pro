@@ -85,3 +85,11 @@ def test_rank_and_assemble_construct() -> None:
 def test_assemble_construct_rejects_unknown_candidates() -> None:
     with pytest.raises(ValueError, match="Select at least one"):
         assemble_construct([], ["missing"])
+
+
+def test_assemble_construct_rejects_partial_unknown_and_duplicate_selections() -> None:
+    candidate = {"id": "known", "type": "mhc-i", "sequence": "ACDEFGHIK"}
+    with pytest.raises(ValueError, match="IDs are unavailable"):
+        assemble_construct([candidate], ["known", "missing"])
+    with pytest.raises(ValueError, match="must be unique"):
+        assemble_construct([candidate], ["known", "known"])

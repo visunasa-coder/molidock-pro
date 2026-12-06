@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from app.services.grid import calculate_bounding_box_grid, resolve_docking_box
 
 
@@ -84,3 +86,35 @@ def test_resolve_docking_box_replaces_only_legacy_default(tmp_path: Path) -> Non
 
     assert generated is False
     assert unchanged == explicit
+
+
+def test_bounding_box_ignores_nonfinite_atom_records(tmp_path: Path) -> None:
+    receptor = tmp_path / "nonfinite-receptor.pdb"
+    receptor.write_text(
+        atom_line(1, 1.0, 2.0, 3.0)
+        + "\n"
+        + atom_line(2, float("nan"), 4.0, 5.0)
+        + "\n"
+        + atom_line(3, 6.0, float("inf"), 7.0)
+        + "\n",
+        encoding="utf-8",
+    )
+
+    grid = calculate_bounding_box_grid(receptor)
+
+    assert grid["center_x"] == 1.0
+    assert grid["center_y"] == 2.0
+    assert grid["center_z"] == 3.0
+    assert all(value == value and abs(value) != float("inf") for key, value in grid.items() if key != "method")
+
+
+def test_bounding_box_rejects_all_nonfinite_atom_records_and_parameters(tmp_path: Path) -> None:
+    receptor = tmp_path / "invalid-coordinates.pdb"
+    receptor.write_text(atom_line(1, float("nan"), 2.0, 3.0) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="No atom coordinates"):
+        calculate_bounding_box_grid(receptor)
+    with pytest.raises(ValueError, match="padding must be finite"):
+        calculate_bounding_box_grid(receptor, padding=float("nan"))
+    with pytest.raises(ValueError, match="Maximum grid size must be finite"):
+        calculate_bounding_box_grid(receptor, max_size=float("inf"))

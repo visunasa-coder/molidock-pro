@@ -1,8 +1,11 @@
+from datetime import datetime, timezone
+import hashlib
 import re
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, status
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
@@ -24,6 +27,7 @@ from app.services.iedb import (
 )
 from app.services.ncbi import (
     NCBIServiceError,
+    NCBISequenceTooLongError,
     fetch_protein_fasta,
     get_blastp_result,
     search_proteins,
@@ -35,9 +39,26 @@ from app.services.vaccine_design import (
     rank_epitope_candidates,
 )
 from app.services.vaccine_reports import write_vaccine_artifacts
+from app.services.antigen_conservation import analyze_aligned_protein_fasta
 
 
 router = APIRouter(prefix="/vaccine", tags=["vaccine"])
+
+
+class AntigenConservationRequest(BaseModel):
+    aligned_fasta: str = Field(min_length=1, max_length=1024 * 1024)
+
+
+@router.post("/sequence/conservation")
+def analyze_antigen_sequence_conservation(
+    payload: AntigenConservationRequest,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Summarize conservation in researcher-supplied pre-aligned antigen sequences."""
+    try:
+        return analyze_aligned_protein_fasta(payload.aligned_fasta)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 VALID_AMINO_ACIDS = set("ACDEFGHIKLMNPQRSTVWY")
 WINDOW_BY_CONSTRUCT = {
@@ -72,9 +93,14 @@ def plan_vaccine_construct(
     fasta: str = Form(...),
     user: User = Depends(get_current_user),
 ) -> dict:
+    if construct_type not in WINDOW_BY_CONSTRUCT:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported construct type. Choose one of: {', '.join(sorted(WINDOW_BY_CONSTRUCT))}.",
+        )
     sequence = validate_protein_sequence(fasta, min_length=9)
 
-    window_size = WINDOW_BY_CONSTRUCT.get(construct_type, 15)
+    window_size = WINDOW_BY_CONSTRUCT[construct_type]
     step = max(window_size, len(sequence) // 6)
     windows = []
 
@@ -114,8 +140,14 @@ def predict_mhc(
     peptide_length: int = Form(9),
     method: str = Form("recommended_epitope"),
     rank_threshold: float | None = Form(None),
+    consent_external_sequence_processing: bool = Form(False),
     user: User = Depends(get_current_user),
 ) -> dict:
+    if not consent_external_sequence_processing:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Confirm external sequence submission consent before sending this antigen to IEDB.",
+        )
     settings = get_settings()
     sequence = validate_protein_sequence(fasta, min_length=8)
 
@@ -166,7 +198,7 @@ def predict_mhc(
         )
 
     try:
-        return predict_mhc_binding(
+        result = predict_mhc_binding(
             sequence=sequence,
             mhc_class=mhc_class,
             alleles=parsed_alleles,
@@ -175,6 +207,14 @@ def predict_mhc(
             rank_threshold=threshold,
             result_limit=settings.iedb_result_limit,
         )
+        return {
+            **result,
+            "externalSequenceSubmissionConsent": {
+                "confirmed": True,
+                "confirmedAtUtc": datetime.now(timezone.utc).isoformat(),
+                "provider": "IEDB Analysis Resource",
+            },
+        }
     except IEDBPredictionError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -186,8 +226,14 @@ def predict_mhc(
 def predict_bcell(
     fasta: str = Form(...),
     method: str = Form("Bepipred-2.0"),
+    consent_external_sequence_processing: bool = Form(False),
     user: User = Depends(get_current_user),
 ) -> dict:
+    if not consent_external_sequence_processing:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Confirm external sequence submission consent before sending this antigen to IEDB.",
+        )
     sequence = validate_protein_sequence(fasta, min_length=10)
     if method not in BCELL_METHODS:
         raise HTTPException(
@@ -196,7 +242,15 @@ def predict_bcell(
         )
 
     try:
-        return predict_bcell_epitopes(sequence=sequence, method=method)
+        result = predict_bcell_epitopes(sequence=sequence, method=method)
+        return {
+            **result,
+            "externalSequenceSubmissionConsent": {
+                "confirmed": True,
+                "confirmedAtUtc": datetime.now(timezone.utc).isoformat(),
+                "provider": "IEDB Analysis Resource",
+            },
+        }
     except IEDBPredictionError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -209,8 +263,14 @@ def predict_processing(
     fasta: str = Form(...),
     alleles: str = Form("HLA-A*02:01"),
     peptide_length: int = Form(9),
+    consent_external_sequence_processing: bool = Form(False),
     user: User = Depends(get_current_user),
 ) -> dict:
+    if not consent_external_sequence_processing:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Confirm external sequence submission consent before sending this antigen to IEDB.",
+        )
     settings = get_settings()
     sequence = validate_protein_sequence(fasta, min_length=8)
     parsed_alleles = parse_hla_alleles(alleles, mhc_class="mhc-i")
@@ -226,12 +286,20 @@ def predict_processing(
             detail="Reduce sequence length or allele count for MHC-I processing.",
         )
     try:
-        return predict_mhci_processing(
+        result = predict_mhci_processing(
             sequence=sequence,
             alleles=parsed_alleles,
             peptide_length=peptide_length,
             result_limit=settings.iedb_result_limit,
         )
+        return {
+            **result,
+            "externalSequenceSubmissionConsent": {
+                "confirmed": True,
+                "confirmedAtUtc": datetime.now(timezone.utc).isoformat(),
+                "provider": "IEDB Analysis Resource",
+            },
+        }
     except IEDBPredictionError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -243,10 +311,11 @@ def predict_processing(
 def search_antigen_source(
     query: str = Query(min_length=2, max_length=300),
     limit: int = Query(default=10, ge=1, le=20),
+    organism: str | None = Query(default=None, min_length=2, max_length=120),
     user: User = Depends(get_current_user),
 ) -> dict:
     try:
-        results = search_proteins(query.strip(), limit=limit)
+        results = search_proteins(query.strip(), limit=limit, organism=organism)
     except NCBIServiceError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -255,6 +324,8 @@ def search_antigen_source(
     return {
         "provider": "NCBI Protein",
         "query": query,
+        "organism_filter": organism or ("Homo sapiens" if "human" in query.casefold() else None),
+        "results_require_researcher_confirmation": True,
         "results": results,
     }
 
@@ -272,6 +343,11 @@ def fetch_antigen_source(
         )
     try:
         return fetch_protein_fasta(clean_accession)
+    except NCBISequenceTooLongError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
     except NCBIServiceError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -344,6 +420,11 @@ def analyze_vaccine_project(
 ) -> dict:
     settings = get_settings()
     project = owned_vaccine_project(db, user, project_id)
+    if not payload.consent_external_sequence_processing:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Confirm external sequence submission consent before sending this project sequence to IEDB.",
+        )
     mhc_i_alleles = parse_hla_alleles(
         ",".join(payload.mhc_i_alleles),
         mhc_class="mhc-i",
@@ -411,6 +492,14 @@ def analyze_vaccine_project(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(exc),
         ) from exc
+    except Exception:
+        project.status = "prediction_failed"
+        db.add(project)
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Vaccine prediction workflow failed unexpectedly.",
+        ) from None
 
     result = {
         **(project.result_json or {}),
@@ -418,14 +507,68 @@ def analyze_vaccine_project(
         "mhcII": mhc_ii,
         "bcell": bcell,
         "processing": processing,
+        "analysisProvenance": {
+            "analyzedAtUtc": datetime.now(timezone.utc).isoformat(),
+            "inputSequenceSha256": hashlib.sha256(project.sequence.encode("ascii")).hexdigest(),
+            "externalSequenceSubmissionConsent": {
+                "confirmed": True,
+                "confirmedAtUtc": datetime.now(timezone.utc).isoformat(),
+                "providers": ["IEDB Analysis Resource"],
+            },
+            "predictors": {
+                "mhcI": {
+                    "provider": mhc_i.get("provider", "IEDB Analysis Resource"),
+                    "method": mhc_i.get("method", "recommended_epitope"),
+                    "alleles": mhc_i_alleles,
+                    "peptideLength": payload.mhc_i_length,
+                    "rankThresholdPercent": payload.mhc_i_rank_threshold,
+                },
+                "mhcII": {
+                    "provider": mhc_ii.get("provider", "IEDB Analysis Resource"),
+                    "method": mhc_ii.get("method", "recommended_epitope"),
+                    "alleles": mhc_ii_alleles,
+                    "peptideLength": payload.mhc_ii_length,
+                    "rankThresholdPercent": payload.mhc_ii_rank_threshold,
+                },
+                "bcell": {
+                    "provider": bcell.get("provider", "IEDB Analysis Resource"),
+                    "method": bcell.get("method", "Bepipred-2.0"),
+                },
+                "mhcIProcessing": (
+                    {
+                        "provider": processing.get("provider", "IEDB Analysis Resource"),
+                        "method": processing.get("method", "recommended"),
+                        "alleles": mhc_i_alleles,
+                        "peptideLength": payload.mhc_i_length,
+                    }
+                    if processing
+                    else None
+                ),
+            },
+            "candidateRanking": {
+                "name": "MoliDock Pro deterministic heuristic",
+                "formula": "MHC rank score + 15 * B-cell overlap fraction + capped MHC-I processing bonus; B-cell region score = 70 + 20 * mean predictor score",
+                "limitations": "Composite values prioritize candidates and are not calibrated probabilities or evidence of protective immunity.",
+            },
+            "softwareVersionLimitation": "IEDB predictor/software versions were not returned by the provider and are not inferred.",
+        },
     }
-    result["candidates"] = rank_epitope_candidates(
-        mhc_i=mhc_i,
-        mhc_ii=mhc_ii,
-        bcell=bcell,
-        processing=processing,
-        limit=payload.candidate_limit,
-    )
+    try:
+        result["candidates"] = rank_epitope_candidates(
+            mhc_i=mhc_i,
+            mhc_ii=mhc_ii,
+            bcell=bcell,
+            processing=processing,
+            limit=payload.candidate_limit,
+        )
+    except Exception:
+        project.status = "prediction_failed"
+        db.add(project)
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Vaccine analysis returned invalid predictor data.",
+        ) from None
     result["validationGaps"] = validation_gaps()
     project.result_json = result
     project.status = "analyzed"
@@ -463,6 +606,7 @@ def build_vaccine_construct(
 def submit_project_blast(
     project_id: str,
     database: str = Form("swissprot"),
+    consent_external_sequence_processing: bool = Form(False),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict:
@@ -472,6 +616,11 @@ def submit_project_blast(
             detail="BLAST database must be swissprot, nr, or refseq_protein.",
         )
     project = owned_vaccine_project(db, user, project_id)
+    if not consent_external_sequence_processing:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Confirm external sequence submission consent before sending this project sequence to NCBI BLAST.",
+        )
     try:
         submission = submit_blastp(project.sequence, database=database)
     except NCBIServiceError as exc:
@@ -481,7 +630,16 @@ def submit_project_blast(
         ) from exc
     project.result_json = {
         **(project.result_json or {}),
-        "blast": {**submission, "status": "submitted", "hits": []},
+        "blast": {
+            **submission,
+            "status": "submitted",
+            "hits": [],
+            "externalSequenceSubmissionConsent": {
+                "confirmed": True,
+                "confirmedAtUtc": datetime.now(timezone.utc).isoformat(),
+                "provider": "NCBI BLAST",
+            },
+        },
     }
     persist_vaccine_artifacts(project, db)
     return project.result_json["blast"]
@@ -551,12 +709,25 @@ def get_vaccine_file(
 
 
 def clean_protein_sequence(value: str) -> str:
-    lines = [line.strip() for line in value.splitlines() if not line.strip().startswith(">")]
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    header_indices = [index for index, line in enumerate(lines) if line.startswith(">")]
+    if len(header_indices) > 1:
+        raise ValueError("Provide one protein FASTA record per analysis request.")
+    if header_indices:
+        header_index = header_indices[0]
+        if header_index != 0:
+            raise ValueError("Protein sequence content must follow its FASTA header.")
+        if not lines[header_index][1:].strip():
+            raise ValueError("The protein FASTA header must contain a record name.")
+        lines = lines[1:]
     return "".join(lines).replace(" ", "").replace("\t", "").upper()
 
 
 def validate_protein_sequence(value: str, *, min_length: int) -> str:
-    sequence = clean_protein_sequence(value)
+    try:
+        sequence = clean_protein_sequence(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     invalid = sorted({letter for letter in sequence if letter not in VALID_AMINO_ACIDS})
 
     if invalid:
@@ -661,7 +832,7 @@ def serialize_vaccine_project(
 def persist_vaccine_artifacts(project: VaccineProject, db: Session) -> None:
     settings = get_settings()
     output_dir = settings.storage_dir / "vaccine" / project.id
-    files = write_vaccine_artifacts(project, output_dir)
+    files = write_vaccine_artifacts(project, output_dir, storage_settings=settings)
     project.report_path = files["report"]
     project.result_json = {**(project.result_json or {}), "files": files}
     db.add(project)
